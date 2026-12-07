@@ -13,6 +13,8 @@ import matplotlib.pyplot as plt
 
 METRICS = ("upd", "precision", "recall", "ndcg")
 GROUP_KEYS = ("setting", "method", "lambda", "n0", "groupType", "group")
+TEST_KEYS = ("selectionCriteria", *GROUP_KEYS)
+TEST_METRICS = ("testUPD", "testPrecision", "testRecall", "testNDCG")
 
 
 def parse_arguments():
@@ -25,6 +27,11 @@ def parse_arguments():
         help="One or more calibration results.csv files. The legacy second positional output directory is supported.",
     )
     parser.add_argument("--out", help="Output directory (default: analysis beside the first input).")
+    parser.add_argument(
+        "--include-selected-test",
+        action="store_true",
+        help="Also summarize the selected_on_validation.csv beside each validation input.",
+    )
     args = parser.parse_args()
 
     paths = list(args.paths)
@@ -35,53 +42,100 @@ def parse_arguments():
         parser.error("Provide at least one results.csv path.")
     if output is None:
         output = str(Path(paths[0]).resolve().parent / "analysis")
-    return paths, output
+    return paths, output, args.include_selected_test
 
 
-def read_split_seed(results_path, run_index, total_runs):
-    manifest_path = Path(results_path).resolve().parent / "manifest.txt"
-    if manifest_path.is_file():
-        entries = {}
-        for line in manifest_path.read_text(encoding="utf-8").splitlines():
-            if "=" in line:
-                key, value = line.split("=", 1)
-                entries[key] = value
-        if "splitSeed" not in entries:
-            raise ValueError(f"{manifest_path} does not record splitSeed.")
-        seed = entries["splitSeed"].strip()
-        if not seed.isdigit():
-            raise ValueError(f"{manifest_path} records splitSeed={entries['splitSeed']!r}, which is not an integer.")
-        return seed
-    if total_runs == 1:
-        return "single"
-    raise ValueError(
-        f"{results_path}: no manifest.txt beside this results file, so its split seed is unknown. "
-        "Multi-run aggregation requires each results.csv to sit next to a manifest.txt that records splitSeed."
+def read_run_manifest(results_path):
+    manifest_path = results_path.parent / "manifest.txt"
+    if not manifest_path.is_file():
+        return {}
+    entries = {}
+    for line in manifest_path.read_text(encoding="utf-8").splitlines():
+        key, separator, value = line.partition("=")
+        if separator:
+            entries[key.strip()] = value.strip()
+    seed = entries.get("splitSeed", "")
+    if not seed.isascii() or not seed.isdigit():
+        raise ValueError(f"{manifest_path} must record an integer splitSeed.")
+    return entries
+
+
+def is_validation_run(manifest):
+    if "resultsScope" in manifest:
+        return manifest["resultsScope"] == "validation"
+    # Earlier validation runs recorded the inner split and selected-only test scope.
+    return (
+        manifest.get("validationSplitSeed", "").isdigit()
+        and manifest.get("testResultsScope") == "selected validation settings only"
     )
 
 
-def load_runs(paths):
+def load_selected_test(path, manifest, validation):
+    test_path = path.with_name("selected_on_validation.csv")
+    test = pd.read_csv(test_path)
+    required = {*TEST_KEYS, *TEST_METRICS, "validationUPD", "validationNDCG",
+                "testUsers", "testScoredUsers"}
+    missing = required - set(test.columns)
+    if missing:
+        raise ValueError(f"{test_path} is missing required columns: {sorted(missing)}")
+
+    selected = set(filter(None, manifest.get("selectedSettings", "").split(",")))
+    if not selected or set(test["setting"]) != selected:
+        raise ValueError(f"{test_path} must contain exactly the manifest's selectedSettings.")
+    keys = list(GROUP_KEYS)
+    validation_rows = validation.loc[validation["setting"].isin(selected), keys + ["upd", "ndcg"]]
+    paired = test.merge(validation_rows, on=keys, how="outer", validate="one_to_one", indicator=True)
+    if not paired["_merge"].eq("both").all() or not np.allclose(
+        paired[["validationUPD", "validationNDCG"]], paired[["upd", "ndcg"]], rtol=0, atol=1e-12
+    ):
+        raise ValueError(f"{test_path} does not match the validation rows in {path}.")
+    return test
+
+
+def load_runs(paths, *, include_selected_test=False):
     required = set(GROUP_KEYS) | set(METRICS)
-    frames = []
+    validation_required = len(paths) > 1 or include_selected_test
+    validation_runs = []
+    test_runs = []
+    validation_only = True
     seen_seeds = set()
     seen_paths = set()
-    for index, path in enumerate(paths):
+    for path in paths:
         resolved = Path(path).resolve()
         if resolved in seen_paths:
             raise ValueError(f"{path} was provided more than once; provide each seed's results.csv exactly once.")
         seen_paths.add(resolved)
-        frame = pd.read_csv(path)
-        missing = required - set(frame.columns)
-        if missing:
-            raise ValueError(f"{path} is missing required columns: {sorted(missing)}")
-        seed = read_split_seed(path, index, len(paths))
+        manifest = read_run_manifest(resolved)
+        is_validation = is_validation_run(manifest)
+        if validation_required and not is_validation:
+            raise ValueError(
+                f"{path}: expected validation results with a matching manifest.txt. "
+                "Legacy held-out sweeps can only be summarized on their own."
+            )
+        validation_only = validation_only and is_validation
+        seed = str(int(manifest["splitSeed"])) if manifest else "single"
         if seed in seen_seeds:
             raise ValueError(f"More than one input uses splitSeed={seed}; provide one run per seed.")
         seen_seeds.add(seed)
-        frame["seed"] = seed
-        frames.append(frame)
-    return pd.concat(frames, ignore_index=True)
 
+        frame = pd.read_csv(resolved)
+        missing = required - set(frame.columns)
+        if missing:
+            raise ValueError(f"{path} is missing required columns: {sorted(missing)}")
+        if frame.empty or frame.duplicated(list(GROUP_KEYS)).any():
+            raise ValueError(f"{path}: expected one result per setting and group.")
+        frame["seed"] = seed
+        validation_runs.append(frame)
+
+        if include_selected_test:
+            test = load_selected_test(resolved, manifest, frame)
+            test.insert(0, "seed", seed)
+            test_runs.append(test)
+    return (
+        pd.concat(validation_runs, ignore_index=True),
+        pd.concat(test_runs, ignore_index=True) if test_runs else None,
+        validation_only,
+    )
 
 def curve(sub, x_metric="upd", y_metric="ndcg"):
     """Return x/y values sorted by x for interpolation or plotting."""
@@ -98,14 +152,14 @@ def family(data, name):
     return pd.concat([base, data[(data.method == "ha") & (data.n0 == n0)]])
 
 
-def aggregate_metrics(data):
+def aggregate_metrics(data, keys=GROUP_KEYS, metrics=METRICS):
     aggregations = {}
-    for metric in METRICS:
+    for metric in metrics:
         aggregations[f"{metric}_mean"] = (metric, "mean")
         aggregations[f"{metric}_std"] = (metric, lambda values: values.std(ddof=1))
     aggregations["seedCount"] = ("seed", "nunique")
-    summary = data.groupby(list(GROUP_KEYS), dropna=False).agg(**aggregations).reset_index()
-    std_columns = [f"{metric}_std" for metric in METRICS]
+    summary = data.groupby(list(keys), dropna=False).agg(**aggregations).reset_index()
+    std_columns = [f"{metric}_std" for metric in metrics]
     summary[std_columns] = summary[std_columns].fillna(0.0)
     return summary.sort_values(["setting", "groupType", "group"]).reset_index(drop=True)
 
@@ -178,12 +232,16 @@ def summarize_matched_gain(per_seed):
 
 
 def main():
-    input_paths, output_dir = parse_arguments()
+    input_paths, output_dir, include_selected_test = parse_arguments()
+    data, test, validation_only = load_runs(input_paths, include_selected_test=include_selected_test)
     os.makedirs(output_dir, exist_ok=True)
-    data = load_runs(input_paths)
     summary = aggregate_metrics(data)
     summary.to_csv(os.path.join(output_dir, "all_settings_by_group.csv"), index=False)
     data.to_csv(os.path.join(output_dir, "all_settings_by_group_by_seed.csv"), index=False)
+    if test is not None:
+        test.to_csv(os.path.join(output_dir, "selected_test_by_seed.csv"), index=False)
+        test_summary = aggregate_metrics(test, TEST_KEYS, TEST_METRICS)
+        test_summary.to_csv(os.path.join(output_dir, "selected_test_summary.csv"), index=False)
 
     n0_values = sorted(data.loc[data.method == "ha", "n0"].dropna().astype(int).unique())
     groups = sorted(
@@ -224,7 +282,8 @@ def main():
     for axis in axes[len(groups) :]:
         axis.set_visible(False)
     axes[0].legend()
-    figure.suptitle("Mean relevance vs popularity alignment across split seeds (error bars = 1 SD)")
+    relevance = "Validation relevance" if validation_only else "Mean relevance"
+    figure.suptitle(f"{relevance} vs popularity alignment across split seeds (error bars = 1 SD)")
     figure.tight_layout()
     figure.savefig(os.path.join(output_dir, "ndcg_vs_upd.png"), dpi=150)
     plt.close(figure)
@@ -240,7 +299,7 @@ def main():
         n0s = sorted(history.n0.unique())
         positions = np.arange(len(buckets))
         width = 0.8 / max(1, len(n0s))
-        figure, axis = plt.subplots(figsize=(7, 4))
+        figure, axis = plt.subplots(figsize=(8, 4.5))
         for index, n0 in enumerate(n0s):
             rows = history[history.n0 == n0].set_index("group").reindex(buckets)
             axis.bar(
@@ -253,9 +312,13 @@ def main():
             )
         axis.axhline(0, color="k", lw=0.8)
         axis.set_xticks(positions, buckets)
-        axis.set_ylabel("Mean NDCG@10 gain over CP at equal UPD")
+        axis.set_ylabel("Mean NDCG@10 gain over fixed CP")
         axis.set_xlabel("History bucket")
-        axis.set_title("History-aware vs fixed CP (error bars = 1 SD)")
+        title = "Validation matched-UPD gain" if validation_only else "Matched-UPD gain"
+        axis.set_title(
+            f"{title} (error bars = 1 SD)\n"
+            "Interpolated within each seed’s overlapping UPD range"
+        )
         axis.legend()
         figure.tight_layout()
         figure.savefig(os.path.join(output_dir, "gain_by_history_bucket.png"), dpi=150)
