@@ -1,6 +1,6 @@
 # Three-seed summary (seeds 42, 43, 44)
 
-This folder combines the three calibration runs. Every seed uses the same code and the same settings. Only `splitSeed` changes, and `alsSeed` is set to the same value.
+This folder combines the three calibration runs. The three runs use the same pipeline and settings. Each run sets `alsSeed` to its `splitSeed`.
 
 ## Runs used
 
@@ -10,7 +10,7 @@ This folder combines the three calibration runs. Every seed uses the same code a
 | 43 | `2026-11-27T18-58-31.586034700Z` | `2026-11-27T20-34-44.309675700Z` | `2026-11-27T21-21-27.917536900Z` |
 | 44 | `2026-11-27T19-49-07.737696900Z` | `2026-11-27T20-45-10.152502100Z` | `2026-11-27T21-48-32.725206900Z` |
 
-Seed 42 is the existing team run. Seeds 43 and 44 were run with the `-seed43` and `-seed44` copies of `als-baseline.ipynb`, `popularity-profiles.ipynb` and `history-aware-calibration.ipynb` in `notebooks/`. The Parquet outputs of these runs stay local and are not in Git.
+Seed 42 is the original team run. The seed-43 and seed-44 notebook copies in `notebooks/` record Monika’s executions. Use the canonical notebooks in the [pipeline instructions](../../README.md#history-aware-calibration) to rerun an experiment. Spark exports stay under the local `outputs/` directory.
 
 All three seeds selected the same settings on validation: the baseline, fixed CP with lambda=0.9, history-aware with N0=50 and lambda=0.9 (best validation NDCG@10), and history-aware with N0=100 and lambda=0.9 (matched-UPD criterion).
 
@@ -20,7 +20,7 @@ Validation results, written by `analysis/history_group_analysis.py` from the thr
 
 - `all_settings_by_group.csv`: mean and standard deviation over the three seeds for all 21 settings, overall and by history bucket and segment.
 - `all_settings_by_group_by_seed.csv`: the same rows for each seed.
-- `matched_upd_by_seed.csv` and `matched_upd_comparison.csv`: NDCG@10 gain of history-aware over fixed CP at equal UPD, per seed and summarized. These are interpolated validation estimates.
+- `matched_upd_by_seed.csv` and `matched_upd_comparison.csv`: NDCG@10 gain of history-aware over fixed CP at equal UPD, per seed and summarized. Each estimate uses interpolation within the overlapping CP and HA validation UPD range for that seed and group.
 - `ndcg_vs_upd.png` and `gain_by_history_bucket.png`: plots of the two tables above with error bars of one standard deviation.
 
 Test results, taken from the three `selected_on_validation.csv` files:
@@ -28,15 +28,21 @@ Test results, taken from the three `selected_on_validation.csv` files:
 - `selected_test_by_seed.csv`: the test rows of the four selected settings for each seed.
 - `selected_test_summary.csv`: mean and sample standard deviation of the test metrics over the three seeds.
 
-The validation files were produced with:
+## Rebuild the published summaries
+
+The per-seed `runs/42/`, `runs/43/`, and `runs/44/` folders contain each run’s `results.csv`, `selected_on_validation.csv`, and `manifest.txt`. The seed-42 folder also retains its single-seed analysis and supplementary results. The seed-43 and seed-44 source rows come from the merged per-seed tables, with run provenance captured from their executed notebooks.
+
+Install `pandas`, `numpy`, and `matplotlib` in your Python environment. From the repository root, run:
 
 ```bash
 python analysis/history_group_analysis.py \
-  outputs/calibration/2026-11-16T01-57-11.331215Z/results.csv \
-  outputs/calibration/2026-11-27T21-21-27.917536900Z/results.csv \
-  outputs/calibration/2026-11-27T21-48-32.725206900Z/results.csv \
-  --out analysis/three-seed
+  analysis/three-seed/runs/42/results.csv \
+  analysis/three-seed/runs/43/results.csv \
+  analysis/three-seed/runs/44/results.csv \
+  --include-selected-test --out analysis/three-seed
 ```
+
+For a new experiment, pass the corresponding `outputs/calibration/<run-id>/results.csv` files instead.
 
 ## Test results, all users (mean ± SD over three seeds)
 
